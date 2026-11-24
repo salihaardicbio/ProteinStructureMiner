@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*_env/
+
+# structure_cascade.py outputs (default and common output folder names)
+structure_cascade_out/
+results/
+cache/
+tmp_downloads/
+structures/
+structures.tar.gz
+signalp/
+final_report.xlsx
+signalp_results.xlsx
+run.log
+
+# ColabFold outputs
+colabfold_*/
+colabfold_raw/
+predicted_relaxed_structures/
+summary.tsv
+summary.xlsx
+pipeline.log
+logs/
+*.a3m
+
+# Structure and sequence data (keep data out of the repo)
+*.pdb
+*.cif
+*.fasta
+*.fa
+*.faa
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
