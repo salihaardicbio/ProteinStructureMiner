@@ -13,6 +13,8 @@
 #   -x  skip AMBER relaxation (default: relax the top-ranked model)
 #   -p  max proteins predicted at the same time (default: 8)
 #   -c  CPU cores per protein (default: 16)
+#   -g  GPU use: auto | yes | no (default: auto = request 1 GPU per protein if the partition has GPUs)
+#   -P  SLURM partition (default: debug)
 #   -t  test mode: predict only the first sequence
 #   -h  show this help
 #
@@ -20,7 +22,7 @@
 #   1. install LocalColabFold if missing, download AlphaFold2 weights if missing
 #   2. clean the FASTA (01_prepare_fasta.py)
 #   3. fetch MSAs from the ColabFold server (head node, needs internet); already fetched ones are skipped
-#   4. submit one SLURM array task per protein (02_predict_array.slurm)
+#   4. submit one SLURM array task per protein (02_predict_array.slurm); GPU first, CPU fallback
 #   5. submit a summary job that runs automatically when all predictions finish (summarize_colabfold.py)
 #
 # Output (~/af_runs/<run name>/):
@@ -39,11 +41,11 @@ COLABFOLD_BIN="$HOME/software/localcolabfold/.pixi/envs/default/bin"
 PARTITION="debug"
 
 INPUT=""; RUN_NAME=""; NUM_MODELS=5; NUM_RECYCLE=3; USE_AMBER=1
-MAX_PARALLEL=8; CPUS=16; TEST_MODE=0
+MAX_PARALLEL=8; CPUS=16; TEST_MODE=0; GPU_MODE="auto"
 
-usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
-while getopts "i:n:m:r:xp:c:th" opt; do
+while getopts "i:n:m:r:xp:c:g:P:th" opt; do
     case "$opt" in
         i) INPUT="$OPTARG" ;;
         n) RUN_NAME="$OPTARG" ;;
@@ -52,6 +54,8 @@ while getopts "i:n:m:r:xp:c:th" opt; do
         x) USE_AMBER=0 ;;
         p) MAX_PARALLEL="$OPTARG" ;;
         c) CPUS="$OPTARG" ;;
+        g) GPU_MODE="$OPTARG" ;;
+        P) PARTITION="$OPTARG" ;;
         t) TEST_MODE=1 ;;
         h) usage 0 ;;
         *) usage 1 ;;
@@ -66,6 +70,20 @@ for f in 00_install_localcolabfold.sh 01_prepare_fasta.py 02_predict_array.slurm
     [ -f "$SCRIPT_DIR/$f" ] || { echo "ERROR: $f not found in $SCRIPT_DIR"; exit 1; }
 done
 command -v sbatch >/dev/null || { echo "ERROR: sbatch not found. Run this on the HPC head node."; exit 1; }
+
+# GPU first: request one GPU per protein when the partition has GPUs (or when forced with -g yes)
+PARTITION_GRES="$(sinfo -h -p "$PARTITION" -o "%G" 2>/dev/null | sort -u | tr '\n' ' ' | sed 's/ *$//')"
+[ -z "${PARTITION_GRES// /}" ] && echo "WARNING: sinfo shows nothing for partition '$PARTITION'. Check the name with: sinfo"
+case "$GPU_MODE" in
+    auto) if echo "$PARTITION_GRES" | grep -qi gpu; then USE_GPU=1; else USE_GPU=0; fi ;;
+    yes)  USE_GPU=1
+          echo "$PARTITION_GRES" | grep -qi gpu || echo "WARNING: partition '$PARTITION' lists no GPUs; SLURM may reject the jobs." ;;
+    no)   USE_GPU=0 ;;
+    *)    echo "ERROR: -g must be auto, yes or no."; exit 1 ;;
+esac
+GPU_ARGS=()
+[ "$USE_GPU" -eq 1 ] && GPU_ARGS=(--gres=gpu:1)
+GPU_RELAX="${GPU_RELAX:-0}"
 
 RUN_NAME="${RUN_NAME:-$(basename "${INPUT%.*}")}"
 WORK_DIR="$HOME/af_runs/$RUN_NAME"
@@ -103,6 +121,13 @@ echo "ColabFold pipeline started $(date)"
 echo "Input:    $INPUT"
 echo "Run dir:  $WORK_DIR"
 echo "Settings: models=$NUM_MODELS recycles=$NUM_RECYCLE amber=$USE_AMBER parallel=$MAX_PARALLEL cpus=$CPUS test=$TEST_MODE"
+if [ "$USE_GPU" -eq 1 ]; then
+    echo "Device:   GPU requested (1 per protein) on partition '$PARTITION'; tasks fall back to CPU if it is unusable"
+elif [ "$GPU_MODE" = "no" ]; then
+    echo "Device:   CPU only on partition '$PARTITION' (GPU switched off with -g no)"
+else
+    echo "Device:   CPU only on partition '$PARTITION' (no GPUs found; partition GRES: ${PARTITION_GRES:-none})"
+fi
 
 # ---------- 1. Install + weights ----------
 step "1/5 Checking LocalColabFold installation"
@@ -179,10 +204,11 @@ step "4/5 Submitting prediction jobs"
 ARRAY_JOB=$(sbatch --parsable \
     --partition="$PARTITION" \
     --cpus-per-task="$CPUS" \
+    ${GPU_ARGS[@]+"${GPU_ARGS[@]}"} \
     --array=1-"$N_TASKS"%"$MAX_PARALLEL" \
     --output="$LOG_DIR/predict_%A_%a.out" \
     --error="$LOG_DIR/predict_%A_%a.err" \
-    --export=ALL,COLABFOLD_BIN="$COLABFOLD_BIN",WORK_DIR="$WORK_DIR",MSA_LIST="$A3M_LIST",RAW_DIR="$RAW_DIR",STRUCT_DIR="$STRUCT_DIR",NUM_MODELS="$NUM_MODELS",NUM_RECYCLE="$NUM_RECYCLE",USE_AMBER="$USE_AMBER" \
+    --export=ALL,COLABFOLD_BIN="$COLABFOLD_BIN",WORK_DIR="$WORK_DIR",MSA_LIST="$A3M_LIST",RAW_DIR="$RAW_DIR",STRUCT_DIR="$STRUCT_DIR",NUM_MODELS="$NUM_MODELS",NUM_RECYCLE="$NUM_RECYCLE",USE_AMBER="$USE_AMBER",GPU_RELAX="$GPU_RELAX" \
     "$SCRIPT_DIR/02_predict_array.slurm")
 ARRAY_JOB="${ARRAY_JOB%%;*}"
 echo "Prediction array job: $ARRAY_JOB ($N_TASKS tasks, max $MAX_PARALLEL at once)"

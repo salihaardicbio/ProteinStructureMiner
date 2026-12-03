@@ -34,7 +34,7 @@ flowchart TD
     subgraph HPC["4c · ColabFold on the HPC · run_pipeline.sh"]
         direction TB
         HEAD["Head node<br/>install LocalColabFold + weights,<br/>01_prepare_fasta.py,<br/>MSAs from ColabFold MMseqs2 server"]
-        ARR["SLURM array · 02_predict_array.slurm<br/>one CPU task per protein:<br/>AlphaFold2 ptm, 5 models, 3 recycles,<br/>AMBER relax of top-ranked model"]
+        ARR["SLURM array · 02_predict_array.slurm<br/>one task per protein, GPU first, CPU fallback:<br/>AlphaFold2 ptm, 5 models, 3 recycles,<br/>AMBER relax of top-ranked model"]
         SUM["Summary job · summarize_colabfold.py<br/>mean pLDDT, pTM, max PAE"]
         RUN[/"~/af_runs/&lt;run&gt;/<br/>predicted_relaxed_structures/<br/>summary.tsv · colabfold_raw/"/]
     end
@@ -73,8 +73,8 @@ Each protein stops at the first structure source that meets the criteria below.
 |---|---|---|
 | `structure_cascade.py` | your PC (Windows/Linux) | Steps 1–4: validation, origin, SignalP, PDB and AlphaFold DB search; writes `colabfold_input.fasta` and reads ColabFold results back |
 | `run_pipeline.sh` | HPC head node (SLURM) | Step 4c on the cluster: installs LocalColabFold if needed, fetches MSAs, submits one SLURM task per protein, summarizes the results |
-| `02_predict_array.slurm` | HPC compute nodes | One CPU prediction per array task; submitted by `run_pipeline.sh` |
-| `run_local_colabfold.sh` | Ubuntu / WSL2 with a GPU or CPU | Step 4c on your own machine instead of the HPC |
+| `02_predict_array.slurm` | HPC compute nodes | One prediction per array task, on a GPU when the job has one, otherwise on CPU; submitted by `run_pipeline.sh` |
+| `run_local_colabfold.sh` | Ubuntu / WSL2 with a GPU or CPU | Step 4c on your own machine instead of the HPC; uses the GPU automatically when one is found |
 | `00_install_localcolabfold.sh` | Linux / HPC head node | Installs LocalColabFold (pixi-based installer) in `~/software/localcolabfold` |
 | `01_prepare_fasta.py` | anywhere | Cleans a FASTA for ColabFold (safe IDs, removes `*`, length filter 30–1500 aa) |
 | `summarize_colabfold.py` | anywhere | One-row-per-protein summary (mean pLDDT, pTM, max PAE) of a ColabFold run |
@@ -256,9 +256,13 @@ Re-running into the same output folder is fast, because origin lookups, UniParc 
    | `-m` / `-r` | 5 / 3 | models per protein / recycles |
    | `-x` | off | skip AMBER relaxation (then `predicted_relaxed_structures/` is not made) |
    | `-p` / `-c` | 8 / 16 | proteins at the same time / CPU cores per protein |
+   | `-g` | `auto` | GPU use: `auto` requests 1 GPU per protein when the partition has GPUs, `yes` always requests one, `no` runs on CPU only |
+   | `-P` | `debug` | SLURM partition (GPU nodes are often in their own partition, e.g. `-P gpu`) |
    | `-t` | off | test mode: first protein only |
 
-   The SLURM partition (`PARTITION="debug"`) and memory (`--mem=32G` in `02_predict_array.slurm`) are set at the top of the scripts; change them for your cluster.
+   **GPU first, CPU fallback.** AlphaFold is many times faster on a GPU. With the default `-g auto`, `run_pipeline.sh` checks the partition with `sinfo` and adds `--gres=gpu:1` to every prediction job if GPUs are listed. Each task then checks that JAX can really use the GPU; if not (no GPU, or a CUDA/driver mismatch), it prints a warning and runs on CPU. The device each task used is the first line of its log (`colabfold_raw/logs/predict_*.out`). AMBER relaxation stays on CPU by default, because GPU relaxation can fail with `Minimization failed after 100 attempts`; start with `GPU_RELAX=1 bash run_pipeline.sh ...` to run it on the GPU as well.
+
+   Memory (`--mem=32G` in `02_predict_array.slurm`) is set at the top of the script; change it for your cluster if needed.
 
 2. Copy the run folder back to your PC and read it into the report:
    ```bash
